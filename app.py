@@ -1392,20 +1392,23 @@ av_usage_placeholder.caption(
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
-# All seasonally adjusted (matches the headline YoY figures BLS/BEA report).
+# All seasonally adjusted (matches the headline figures BLS/BEA report; month-
+# over-month inflation is conventionally reported seasonally adjusted too).
 INFLATION_SERIES = [
-    ("Year over Year (CPI)", "CPIAUCSL"),
-    ("Year over Year (CPI ex Energy & Food)", "CPILFESL"),
-    ("Year over Year (PCE)", "PCEPI"),
-    ("Year over Year (PCE ex Energy & Food)", "PCEPILFE"),
+    ("CPI", "CPIAUCSL"),
+    ("CPI ex Energy & Food", "CPILFESL"),
+    ("PCE", "PCEPI"),
+    ("PCE ex Energy & Food", "PCEPILFE"),
 ]
 
 
 @st.cache_data(ttl=21600)  # 6h; FRED indices update monthly
-def fetch_fred_yoy(series_id):
-    """Fetch a monthly FRED index via its no-API-key CSV endpoint and return the
-    year-over-year % change as a Series indexed by month-start date. The table
-    refreshes automatically as FRED publishes new months. Returns None on error."""
+def fetch_fred_index(series_id):
+    """Fetch a monthly FRED index via its no-API-key CSV endpoint, reindexed to a
+    complete monthly calendar so period-over-period math aligns by actual month
+    (a positional shift would skew every value after a missing month). Returns a
+    Series indexed by month-start date, or None on error. Cached once per series
+    so the YoY and MoM tables share a single fetch."""
     try:
         resp = requests.get(
             "https://fred.stlouisfed.org/graph/fredgraph.csv",
@@ -1419,20 +1422,23 @@ def fetch_fred_yoy(series_id):
         s = df.dropna().set_index("date")["val"].sort_index()
         if s.empty:
             return None
-        # Reindex to a complete monthly range before the 12-period shift, so YoY
-        # aligns by actual calendar month. If a month is missing from the FRED
-        # series (it happens), a positional .shift(12) would otherwise compare
-        # against the wrong base month and skew every YoY after the gap.
-        s = s.reindex(pd.date_range(s.index.min(), s.index.max(), freq="MS"))
-        return (s / s.shift(12) - 1) * 100
+        return s.reindex(pd.date_range(s.index.min(), s.index.max(), freq="MS"))
     except Exception:
         return None
 
 
-def yoy_grid(yoy_series, start_year=2010):
-    """Pivot a monthly YoY series into {year: [Jan..Dec]} of rounded values."""
+def period_change(index_series, periods):
+    """Percent change over `periods` months (12 = year-over-year, 1 = month-over-
+    month), aligned by calendar month. Returns a Series, or None."""
+    if index_series is None:
+        return None
+    return (index_series / index_series.shift(periods) - 1) * 100
+
+
+def change_grid(change_series, start_year=2010):
+    """Pivot a monthly %-change series into {year: [Jan..Dec]} of rounded values."""
     grid = {}
-    for date, val in yoy_series.dropna().items():
+    for date, val in change_series.dropna().items():
         if date.year < start_year:
             continue
         grid.setdefault(date.year, [None] * 12)[date.month - 1] = round(float(val), 1)
@@ -1469,15 +1475,28 @@ def render_inflation_table(title, grid):
     st.markdown(''.join(html), unsafe_allow_html=True)
 
 
-st.divider()
-st.header("US Inflation — Year over Year (%)")
-st.caption(
+def render_inflation_section(header, caption, periods, label_prefix):
+    """Render the four inflation heatmaps for one change type (YoY or MoM)."""
+    st.divider()
+    st.header(header)
+    st.caption(caption)
+    for _name, _sid in INFLATION_SERIES:
+        change = period_change(fetch_fred_index(_sid), periods)
+        if change is None:
+            st.caption(f"{_name}: could not load from FRED right now — try Refresh.")
+            continue
+        render_inflation_table(f"{label_prefix} ({_name})", change_grid(change))
+
+
+render_inflation_section(
+    "US Inflation — Year over Year (%)",
     "Monthly year-over-year change in each price index (seasonally adjusted), from "
-    "FRED. Updates automatically as new data is released; blank cells aren't out yet."
+    "FRED. Updates automatically as new data is released; blank cells aren't out yet.",
+    12, "Year over Year",
 )
-for _title, _sid in INFLATION_SERIES:
-    _yoy = fetch_fred_yoy(_sid)
-    if _yoy is None:
-        st.caption(f"{_title}: could not load from FRED right now — try Refresh.")
-        continue
-    render_inflation_table(_title, yoy_grid(_yoy, start_year=2010))
+render_inflation_section(
+    "US Inflation — Month over Month (%)",
+    "Change from the prior month in each price index (seasonally adjusted), from "
+    "FRED. Updates automatically as new data is released; blank cells aren't out yet.",
+    1, "Month over Month",
+)
