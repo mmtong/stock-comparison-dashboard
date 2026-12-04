@@ -148,6 +148,7 @@ st.session_state.cmp_tickers = st.multiselect(
 if st.button("🔄 Refresh data", help="Clear cached data and re-fetch from the providers"):
     st.session_state.pop("_fund_cache", None)
     st.session_state.pop("_av_income_cache", None)
+    st.session_state.pop("_av_eps_cache", None)
     st.cache_data.clear()
     st.rerun()
 
@@ -224,15 +225,15 @@ def fetch_price_history(ticker, start, end):
     return yf.Ticker(ticker).history(start=start, end=end)
 
 
-@st.cache_data(ttl=3600)
 def fetch_av_eps(ticker):
     """Fetch full quarterly reported-EPS history from Alpha Vantage.
     Returns (series_or_None, status_message).
 
-    Free tier is 25 calls/day; we make one call per ticker (cached 5 min).
-    Alpha Vantage signals problems with an 'Information', 'Note', or
-    'Error Message' key instead of 'quarterlyEarnings' — we surface that text
-    so the UI can explain why it fell back to yfinance."""
+    Not memoized directly — get_av_eps() caches successes for hours but retries
+    failures after ~60s, so a transient rate limit doesn't leave EPS / P/E N/A
+    for the full TTL. Alpha Vantage signals problems with an 'Information',
+    'Note', or 'Error Message' key instead of 'quarterlyEarnings' — we surface
+    that text so the UI can explain why it fell back to yfinance."""
     if not ALPHAVANTAGE_API_KEY or ALPHAVANTAGE_API_KEY == "your_alphavantage_api_key_here":
         return None, "no API key configured"
     try:
@@ -263,6 +264,23 @@ def fetch_av_eps(ticker):
         return df["reportedEPS"].rename(ticker), "ok"
     except Exception as e:
         return None, f"request failed: {e}"
+
+
+def get_av_eps(ticker):
+    """Completeness-aware cache around fetch_av_eps: cache a successful EPS series
+    for hours, but retry a failure after ~60s so a transient Alpha Vantage rate
+    limit doesn't leave EPS / P/E blank for the full TTL. Returns (series, status)."""
+    COMPLETE_TTL = 3600  # 1h; quarterly EPS changes only a few times a year
+    FAILED_TTL = 60      # retry soon after a rate-limited call
+    cache = st.session_state.setdefault("_av_eps_cache", {})
+    entry = cache.get(ticker)
+    if entry:
+        ttl = COMPLETE_TTL if entry["ok"] else FAILED_TTL
+        if time.time() - entry["ts"] < ttl:
+            return entry["data"]
+    series, status = fetch_av_eps(ticker)
+    cache[ticker] = {"data": (series, status), "ts": time.time(), "ok": series is not None}
+    return series, status
 
 
 def fetch_av_income_statement(ticker):
@@ -559,7 +577,7 @@ with st.spinner("Fetching stock data..."):
 
         # Alpha Vantage data shared with the EPS / income charts (already cached,
         # so reusing it for the fallback below adds no extra API calls).
-        av_series, av_status = fetch_av_eps(ticker)
+        av_series, av_status = get_av_eps(ticker)
         av_income = get_av_income(ticker)
 
         # Yahoo throttled and its paid OVERVIEW fallback is gone — rebuild the
@@ -1231,7 +1249,7 @@ if deep_ticker_input:
     if dd_hist is not None and not dd_hist.empty:
         dd_fund = get_fundamentals(deep_ticker_input)
         dd_info = dd_fund["info"]
-        dd_av_series, _ = fetch_av_eps(deep_ticker_input)
+        dd_av_series, _ = get_av_eps(deep_ticker_input)
         dd_data = {
             "earnings_dates": dd_fund["earnings_dates"],
             "income_stmt": dd_fund["income_stmt"],
