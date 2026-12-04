@@ -223,6 +223,31 @@ def fetch_price_history(ticker, start, end):
     return yf.Ticker(ticker).history(start=start, end=end)
 
 
+@st.cache_data(ttl=86400)  # 1 day; raises on failure so the failure isn't cached
+def fetch_company_name(ticker):
+    """Company name from Twelve Data's /quote endpoint (key-based, not IP-throttled).
+    Used for the table header when Yahoo is throttled and we have no name from it."""
+    if not TWELVEDATA_API_KEY or TWELVEDATA_API_KEY == "your_twelvedata_api_key_here":
+        raise RuntimeError("no Twelve Data key")
+    resp = requests.get(
+        "https://api.twelvedata.com/quote",
+        params={"symbol": ticker, "apikey": TWELVEDATA_API_KEY}, timeout=10,
+    )
+    resp.raise_for_status()
+    name = resp.json().get("name")
+    if not name:
+        raise RuntimeError("no name returned")
+    return name
+
+
+def get_company_name(ticker):
+    """Company name via Twelve Data, cached across sessions; None on failure."""
+    try:
+        return fetch_company_name(ticker)
+    except Exception:
+        return None
+
+
 def fetch_av_eps(ticker):
     """Fetch full quarterly reported-EPS history from Alpha Vantage.
     Returns (series_or_None, status_message).
@@ -496,9 +521,10 @@ def reconstruct_fundamentals(info, av_eps, av_income, hist, ticker):
         if ni is not None and ni_prior and ni_prior > 0:
             info.setdefault("_av_earnings_growth_yoy", ni / ni_prior - 1)
 
-    # Name fallback so the table header shows the ticker, not "N/A".
+    # Name fallback (Yahoo didn't supply one): use Twelve Data's company name so
+    # the header reads "CrowdStrike Holdings, Inc. (CRWD)" rather than "CRWD (CRWD)".
     if not info.get("shortName"):
-        info["shortName"] = info.get("longName") or ticker
+        info["shortName"] = info.get("longName") or get_company_name(ticker) or ticker
     return info
 
 
