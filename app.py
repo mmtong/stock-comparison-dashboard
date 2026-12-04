@@ -147,9 +147,7 @@ st.session_state.cmp_tickers = st.multiselect(
 # to a transient rate limit and you don't want to wait for the cache to expire.
 if st.button("🔄 Refresh data", help="Clear cached data and re-fetch from the providers"):
     st.session_state.pop("_fund_cache", None)
-    st.session_state.pop("_av_income_cache", None)
-    st.session_state.pop("_av_eps_cache", None)
-    st.cache_data.clear()
+    st.cache_data.clear()  # clears the cross-session AV / FRED / price caches
     st.rerun()
 
 range_map = {
@@ -266,21 +264,22 @@ def fetch_av_eps(ticker):
         return None, f"request failed: {e}"
 
 
-def get_av_eps(ticker):
-    """Completeness-aware cache around fetch_av_eps: cache a successful EPS series
-    for hours, but retry a failure after ~60s so a transient Alpha Vantage rate
-    limit doesn't leave EPS / P/E blank for the full TTL. Returns (series, status)."""
-    COMPLETE_TTL = 3600  # 1h; quarterly EPS changes only a few times a year
-    FAILED_TTL = 60      # retry soon after a rate-limited call
-    cache = st.session_state.setdefault("_av_eps_cache", {})
-    entry = cache.get(ticker)
-    if entry:
-        ttl = COMPLETE_TTL if entry["ok"] else FAILED_TTL
-        if time.time() - entry["ts"] < ttl:
-            return entry["data"]
+@st.cache_data(ttl=3600)  # 1h; raises on failure so the failure isn't cached
+def _av_eps_cached(ticker):
     series, status = fetch_av_eps(ticker)
-    cache[ticker] = {"data": (series, status), "ts": time.time(), "ok": series is not None}
+    if series is None:
+        raise RuntimeError(status or "Alpha Vantage EPS unavailable")
     return series, status
+
+
+def get_av_eps(ticker):
+    """Cache a successful EPS series across sessions (process-level, so it survives
+    browser reloads); a failure raises inside the cached call, so it is NOT cached
+    and the next render retries. Returns (series, status)."""
+    try:
+        return _av_eps_cached(ticker)
+    except Exception as e:
+        return None, str(e)
 
 
 def fetch_av_income_statement(ticker):
@@ -317,22 +316,24 @@ def fetch_av_income_statement(ticker):
         return None
 
 
+@st.cache_data(ttl=21600)  # 6h; raises on failure so the failure isn't cached
+def _av_income_cached(ticker):
+    df = fetch_av_income_statement(ticker)
+    if df is None:
+        raise RuntimeError("Alpha Vantage income unavailable")
+    return df
+
+
 def get_av_income(ticker):
-    """Completeness-aware cache around fetch_av_income_statement: cache a
-    successful result for hours, but retry a failure after ~60s so a transient
-    Alpha Vantage rate limit doesn't leave a company stuck on Yahoo's ~5-quarter
-    fallback for the full TTL."""
-    COMPLETE_TTL = 21600  # 6h; quarterly statements change only a few times a year
-    FAILED_TTL = 60       # retry soon after a rate-limited call
-    cache = st.session_state.setdefault("_av_income_cache", {})
-    entry = cache.get(ticker)
-    if entry:
-        ttl = COMPLETE_TTL if entry["ok"] else FAILED_TTL
-        if time.time() - entry["ts"] < ttl:
-            return entry["data"]
-    data = fetch_av_income_statement(ticker)
-    cache[ticker] = {"data": data, "ts": time.time(), "ok": data is not None}
-    return data
+    """Cache a successful income statement across sessions (process-level, so it
+    survives browser reloads and is shared across the cloud instance). A failure
+    raises inside the cached call, so it is NOT cached and the next render retries
+    — the free tier's ~5-requests/minute limit otherwise leaves a different
+    endpoint blank each reload. Returns the DataFrame or None."""
+    try:
+        return _av_income_cached(ticker)
+    except Exception:
+        return None
 
 
 # Maps the income-statement row names used in the charts to Alpha Vantage's
