@@ -382,78 +382,16 @@ def _info_has_fundamentals(info):
     )
 
 
-def fetch_av_overview(ticker):
-    """Fetch company fundamentals from Alpha Vantage's OVERVIEW endpoint and map
-    them onto yfinance-style `info` keys. Returns (info_dict_or_None, status).
-
-    Key-based and not subject to Yahoo's per-IP rate limiting, so this is the
-    fallback that keeps the Key Fundamentals table populated when Yahoo throttles
-    the shared cloud IP. Not memoized directly — successful results are cached by
-    the completeness-aware get_fundamentals() layer, while failures are left
-    uncached so the next refresh retries instead of serving a stale blank."""
-    if not ALPHAVANTAGE_API_KEY or ALPHAVANTAGE_API_KEY == "your_alphavantage_api_key_here":
-        return None, "no API key configured"
-    try:
-        # Only runs on a cache miss (a real network call), so this counts genuine
-        # usage against the daily quota.
-        record_av_call()
-        resp = requests.get(
-            "https://www.alphavantage.co/query",
-            params={"function": "OVERVIEW", "symbol": ticker, "apikey": ALPHAVANTAGE_API_KEY},
-            timeout=10,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        if not data or "Symbol" not in data:
-            # Surface AV's own message (rate limit, premium notice, bad symbol).
-            note = data.get("Information") or data.get("Note") or data.get("Error Message")
-            return None, str(note)[:200] if note else "no overview data returned"
-
-        def num(*keys):
-            """First parseable float among the given AV fields, else None."""
-            for key in keys:
-                v = data.get(key)
-                if v in (None, "None", "", "-"):
-                    continue
-                try:
-                    return float(v)
-                except (TypeError, ValueError):
-                    continue
-            return None
-
-        name = data.get("Name") or None
-        info = {
-            "shortName": name,
-            "longName": name,
-            "marketCap": num("MarketCapitalization"),
-            "trailingPE": num("TrailingPE", "PERatio"),
-            "forwardPE": num("ForwardPE"),
-            "trailingEps": num("DilutedEPSTTM", "EPS"),
-            "totalRevenue": num("RevenueTTM"),
-            "profitMargins": num("ProfitMargin"),
-            "trailingAnnualDividendYield": num("DividendYield"),
-            "fiftyTwoWeekHigh": num("52WeekHigh"),
-            "fiftyTwoWeekLow": num("52WeekLow"),
-            # AV reports quarterly YoY growth; used as a fallback for the table's
-            # growth columns when annual income-statement data is unavailable.
-            "_av_revenue_growth_yoy": num("QuarterlyRevenueGrowthYOY"),
-            "_av_earnings_growth_yoy": num("QuarterlyEarningsGrowthYOY"),
-        }
-        return info, "ok"
-    except Exception as e:
-        return None, f"request failed: {e}"
-
-
 def fetch_fundamentals(ticker):
-    """Fetch fundamentals for one ticker. NEVER raises.
+    """Fetch yfinance fundamentals for one ticker. NEVER raises.
 
-    `info` drives the Key Fundamentals table, so it's fetched with a short
-    retry/backoff; if Yahoo is still throttling the shared cloud IP, the table
-    falls back to Alpha Vantage's OVERVIEW endpoint (key-based, not IP-throttled)
-    so it never goes fully blank. Statement-level data (financials, balance
-    sheet, earnings dates) is fetched once and left empty if throttled — those
-    feed secondary charts and have no free key-based equivalent. `info_source`
-    records where the table data came from."""
+    `info` drives the Key Fundamentals table and is fetched with a short
+    retry/backoff. If Yahoo keeps throttling the shared cloud IP, the table is
+    rebuilt downstream by reconstruct_fundamentals() from still-free sources —
+    Alpha Vantage's OVERVIEW endpoint that used to serve as the fallback is now
+    premium-only. Statement-level data (financials, balance sheet, earnings
+    dates) is fetched once and left empty if throttled. `info_source` records
+    where the table data came from."""
     out = {
         "info": {}, "financials": None, "quarterly_financials": None,
         "income_stmt": None, "earnings_dates": None, "balance_sheet": None,
@@ -466,7 +404,7 @@ def fetch_fundamentals(ticker):
 
     if stock is not None:
         info = _fetch_with_retry(lambda: stock.info) or {}
-        out["info"] = info  # may be partial; the fallback below fills it if needed
+        out["info"] = info  # may be partial; reconstructed downstream if needed
         if _info_has_fundamentals(info):
             out["info_source"] = "Yahoo Finance"
         getters = {
@@ -483,21 +421,66 @@ def fetch_fundamentals(ticker):
                     out[key] = val
             except Exception:
                 pass
-
-    # Fallback: when Yahoo's `info` is missing the headline metrics — whether it
-    # came back empty OR as a partial dict — source the table from Alpha Vantage.
-    # (The partial-dict case is the subtle one that used to slip through and leave
-    # the table N/A.) Merge so any usable Yahoo fields are kept and AV fills the rest.
-    if not _info_has_fundamentals(out["info"]):
-        av_info, _ = fetch_av_overview(ticker)
-        if _info_has_fundamentals(av_info):
-            merged = dict(av_info)
-            for k, v in (out["info"] or {}).items():
-                if v is not None:
-                    merged[k] = v
-            out["info"] = merged
-            out["info_source"] = "Alpha Vantage"
     return out
+
+
+def reconstruct_fundamentals(info, av_eps, av_income, hist, ticker):
+    """Rebuild the Key Fundamentals fields from still-free sources when Yahoo is
+    throttled (its paid OVERVIEW fallback is no longer available): Alpha Vantage
+    EARNINGS (TTM EPS) and INCOME_STATEMENT (TTM revenue, net income, YoY growth),
+    plus the Twelve Data price history already fetched (current price, 52-week
+    range). Fills only missing fields of `info` and returns the merged dict.
+
+    Market cap, forward P/E, forward EPS and dividend yield have no free source,
+    so they stay N/A; EPS/P/E use Alpha Vantage's *reported* figures, which can
+    differ from Yahoo's GAAP values. Adds no API calls — it reuses data the
+    charts already fetched."""
+    info = dict(info or {})
+
+    # Current price + trailing 52-week range from the price history on hand.
+    if hist is not None and not hist.empty and "Close" in hist:
+        close = hist["Close"].dropna()
+        if not close.empty:
+            info.setdefault("currentPrice", float(close.iloc[-1]))
+            idx = close.index.tz_localize(None) if close.index.tz is not None else close.index
+            year = close[idx >= (idx.max() - pd.Timedelta(days=365))]
+            if not year.empty:
+                info.setdefault("fiftyTwoWeekHigh", float(year.max()))
+                info.setdefault("fiftyTwoWeekLow", float(year.min()))
+
+    # TTM reported EPS and a derived P/E from Alpha Vantage EARNINGS.
+    if av_eps is not None and not av_eps.empty and len(av_eps) >= 4:
+        ttm_eps = float(av_eps.sort_index().iloc[-4:].sum())
+        info.setdefault("trailingEps", ttm_eps)
+        price = info.get("currentPrice")
+        if price and ttm_eps > 0:
+            info.setdefault("trailingPE", price / ttm_eps)
+
+    # TTM revenue / net income / margin and YoY growth from AV INCOME_STATEMENT.
+    if av_income is not None and not av_income.empty:
+        def ttm(col, quarters_back=0):
+            if col not in av_income.columns:
+                return None
+            s = av_income[col].dropna().sort_index()
+            end = len(s) - quarters_back
+            start = end - 4
+            return float(s.iloc[start:end].sum()) if start >= 0 and end - start == 4 else None
+        rev, ni = ttm("totalRevenue"), ttm("netIncome")
+        if rev:
+            info.setdefault("totalRevenue", rev)
+            if ni is not None:
+                info.setdefault("profitMargins", ni / rev)
+            rev_prior = ttm("totalRevenue", quarters_back=4)
+            if rev_prior:
+                info.setdefault("_av_revenue_growth_yoy", rev / rev_prior - 1)
+        ni_prior = ttm("netIncome", quarters_back=4)
+        if ni is not None and ni_prior and ni_prior > 0:
+            info.setdefault("_av_earnings_growth_yoy", ni / ni_prior - 1)
+
+    # Name fallback so the table header shows the ticker, not "N/A".
+    if not info.get("shortName"):
+        info["shortName"] = info.get("longName") or ticker
+    return info
 
 
 def get_fundamentals(ticker):
@@ -563,7 +546,7 @@ with st.spinner("Fetching stock data..."):
     stock_data = {}
     failed = []
     degraded = []          # statement-level charts throttled (revenue/net income/debt)
-    av_fundamentals = []   # Key Fundamentals table served via Alpha Vantage fallback
+    reconstructed = []     # table rebuilt from Alpha Vantage + Twelve Data (Yahoo down)
     incomplete = []        # table N/A: Yahoo AND Alpha Vantage both unavailable
     for ticker in tickers:
         hist = fetch_price_history(ticker, price_fetch_start, end_date)
@@ -571,29 +554,35 @@ with st.spinner("Fetching stock data..."):
             failed.append(ticker)
             continue
         fund = get_fundamentals(ticker)
-        if not _info_has_fundamentals(fund.get("info")):
-            incomplete.append(ticker)
         info = dict(fund.get("info") or {})
-        if fund.get("info_source") == "Alpha Vantage":
-            av_fundamentals.append(ticker)
-            # AV's OVERVIEW omits current price and forward EPS — derive them from
-            # the Twelve Data price history we already have so those columns aren't
-            # blank. (forwardEps = price / forwardPE.)
-            last_close = float(hist["Close"].iloc[-1])
-            info.setdefault("currentPrice", last_close)
-            fpe = info.get("forwardPE")
-            if fpe and info.get("forwardEps") is None:
-                info["forwardEps"] = last_close / fpe
-        fund = {**fund, "info": info}
+        info_source = fund.get("info_source")
+
+        # Alpha Vantage data shared with the EPS / income charts (already cached,
+        # so reusing it for the fallback below adds no extra API calls).
+        av_series, av_status = fetch_av_eps(ticker)
+        av_income = get_av_income(ticker)
+
+        # Yahoo throttled and its paid OVERVIEW fallback is gone — rebuild the
+        # table from the still-free sources we already have in hand.
+        if not _info_has_fundamentals(info):
+            info = reconstruct_fundamentals(info, av_series, av_income, hist, ticker)
+            if _info_has_fundamentals(info):
+                info_source = "Reconstructed"
+
+        if not _info_has_fundamentals(info):
+            incomplete.append(ticker)
+        elif info_source == "Reconstructed":
+            reconstructed.append(ticker)
+
+        fund = {**fund, "info": info, "info_source": info_source}
         # Statement-level data feeds the revenue/net income/debt charts; if Yahoo
-        # throttled it, those degrade even when the table is served from AV.
+        # throttled it, those degrade even when the table itself is rebuilt.
         if fund.get("financials") is None:
             degraded.append(ticker)
         stock_data[ticker] = {"history": hist, **fund}
-        av_series, av_status = fetch_av_eps(ticker)
         stock_data[ticker]["av_eps"] = av_series
         stock_data[ticker]["av_status"] = av_status
-        stock_data[ticker]["av_income"] = get_av_income(ticker)
+        stock_data[ticker]["av_income"] = av_income
 
 if failed:
     st.error(
@@ -608,16 +597,17 @@ if not stock_data:
 if incomplete:
     st.warning(
         "Key Fundamentals are temporarily incomplete for: " + ", ".join(incomplete)
-        + " — both Yahoo Finance and the Alpha Vantage fallback are rate-limited "
-        "right now. This usually clears within a minute; press **🔄 Refresh data** "
-        "above to retry."
+        + " — Yahoo Finance and Alpha Vantage are both rate-limited right now. "
+        "This usually clears within a minute; press **🔄 Refresh data** above to retry."
     )
 
-if av_fundamentals:
+if reconstructed:
     st.info(
-        "Key Fundamentals for " + ", ".join(av_fundamentals)
-        + " are served from Alpha Vantage because Yahoo Finance is rate-limiting "
-        "the shared cloud IP. The table values are current."
+        "Key Fundamentals for " + ", ".join(reconstructed)
+        + " are rebuilt from Alpha Vantage + Twelve Data because Yahoo Finance is "
+        "rate-limiting. Market cap, forward P/E, forward EPS and dividend yield "
+        "aren't available from those free sources (shown as N/A), and EPS / P/E "
+        "use reported figures that may differ slightly from Yahoo's."
     )
 
 if degraded:
